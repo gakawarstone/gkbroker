@@ -27,6 +27,11 @@ class TaskResult(BaseModel):
     result: str
 
 
+class TaskError(BaseModel):
+    task_id: str
+    error_message: str
+
+
 # Enqueue a new task
 @app.post("/enqueue")
 async def enqueue_task(payload: TaskPayload):
@@ -51,7 +56,7 @@ async def get_task(function: str):
             del task_queue[i]
             task_status[task_id] = "processing"
             return {"task_id": task_id, "function": task_fn, "data": data}
-            
+
     # No task with the specified function was found
     return {"task_id": None, "function": None, "data": None}
 
@@ -66,6 +71,16 @@ async def submit_result(result: TaskResult):
     return {"status": "completed", "task_id": result.task_id}
 
 
+# Worker submits error
+@app.post("/submit_error")
+async def submit_error(error: TaskError):
+    if error.task_id not in task_status:
+        return {"error": "Invalid task_id"}
+    task_results[error.task_id] = error.error_message
+    task_status[error.task_id] = "failed"
+    return {"status": "failed", "task_id": error.task_id}
+
+
 # Client checks task result
 @app.get("/result/{task_id}")
 async def get_result(task_id: str):
@@ -74,3 +89,4 @@ async def get_result(task_id: str):
         return {"error": "Task not found"}
     result = task_results.get(task_id)
     return {"task_id": task_id, "status": status, "result": result}
+
