@@ -2,21 +2,42 @@ from typing import Any
 from typing import Dict, Optional, List
 import uuid
 from collections import deque
+from enum import Enum
 
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI()
 
-# In-memory stores
-task_queue = deque()  # queue of (task_id, function, data)
-task_status: Dict[str, str] = {}  # task_id -> "pending" | "processing" | "completed"
-task_function: Dict[str, str] = {}  # task_id -> original function
-task_data: Dict[str, list[Any]] = {}  # task_id -> original data
-task_results: Dict[str, str] = {}  # task_id -> result
+# Consolidated storage - single dictionary for all tasks
+tasks: Dict[str, "Task"] = {}
+
+# Function-specific queues using deques for O(1) operations
+function_queues: Dict[str, deque] = {}  # function_name -> deque of task_ids
 
 
 # Models
+
+
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class Task(BaseModel):
+    id: str = Field(..., description="Unique task identifier")
+    function: str = Field(..., description="Function name to execute")
+    data: List[Any] = Field(default_factory=list, description="Task data payload")
+    status: TaskStatus = Field(
+        default=TaskStatus.PENDING, description="Current task status"
+    )
+    result: Optional[str] = Field(
+        default=None, description="Task result or error message"
+    )
+
+
 class TaskPayload(BaseModel):
     function: str
     data: list[Any]
@@ -36,57 +57,94 @@ class TaskError(BaseModel):
 @app.post("/enqueue")
 async def enqueue_task(payload: TaskPayload):
     task_id = str(uuid.uuid4())
-    task_queue.append((task_id, payload.function, payload.data))
-    task_status[task_id] = "pending"
-    task_function[task_id] = payload.function
-    task_data[task_id] = payload.data
+
+    # Create task instance
+    task = Task(id=task_id, function=payload.function, data=payload.data)
+    tasks[task_id] = task
+
+    # Add to function-specific queue
+    if payload.function not in function_queues:
+        function_queues[payload.function] = deque()
+    function_queues[payload.function].append(task_id)
+
     return {"task_id": task_id, "status": "pending"}
+
+
+# Cancel a task if not yet acknowledged (still in queue)
+@app.delete("/cancel/{task_id}")
+async def cancel_task(task_id: str):
+    if task_id not in tasks:
+        return {"error": "Task not found"}
+
+    task = tasks[task_id]
+
+    # Only cancel if still pending (in queue)
+    if task.status == TaskStatus.PENDING:
+        # Remove from function queue
+        if (
+            task.function in function_queues
+            and task_id in function_queues[task.function]
+        ):
+            function_queues[task.function].remove(task_id)
+
+        # Single deletion from tasks dict
+        del tasks[task_id]
+
+        return {"task_id": task_id, "status": "cancelled"}
+
+    # If already being processed or completed
+    else:
+        return {
+            "error": "Task already acknowledged",
+            "task_id": task_id,
+            "status": task.status.value,
+        }
 
 
 # Worker fetches next pending task
 @app.get("/get_task")
 async def get_task(function: str):
-    if not task_queue:
+    # Check if function exists and has pending tasks
+    if function not in function_queues or not function_queues[function]:
         return {"task_id": None, "function": None, "data": None}
 
-    # Find the first task with the specified function
-    for i, (task_id, task_fn, data) in enumerate(task_queue):
-        if task_fn == function:
-            # Remove the task from the deque
-            del task_queue[i]
-            task_status[task_id] = "processing"
-            return {"task_id": task_id, "function": task_fn, "data": data}
+    # O(1) retrieval
+    task_id = function_queues[function].popleft()
+    task = tasks[task_id]
+    task.status = TaskStatus.PROCESSING
 
-    # No task with the specified function was found
-    return {"task_id": None, "function": None, "data": None}
+    return {"task_id": task.id, "function": task.function, "data": task.data}
 
 
 # Worker submits result
 @app.post("/submit_result")
 async def submit_result(result: TaskResult):
-    if result.task_id not in task_status:
+    if result.task_id not in tasks:
         return {"error": "Invalid task_id"}
-    task_results[result.task_id] = result.result
-    task_status[result.task_id] = "completed"
+
+    task = tasks[result.task_id]
+    task.result = result.result
+    task.status = TaskStatus.COMPLETED
     return {"status": "completed", "task_id": result.task_id}
 
 
 # Worker submits error
 @app.post("/submit_error")
 async def submit_error(error: TaskError):
-    if error.task_id not in task_status:
+    if error.task_id not in tasks:
         return {"error": "Invalid task_id"}
-    task_results[error.task_id] = error.error_message
-    task_status[error.task_id] = "failed"
+
+    task = tasks[error.task_id]
+    task.result = error.error_message
+    task.status = TaskStatus.FAILED
     return {"status": "failed", "task_id": error.task_id}
 
 
 # Client checks task result
 @app.get("/result/{task_id}")
 async def get_result(task_id: str):
-    status = task_status.get(task_id)
-    if not status:
+    if task_id not in tasks:
         return {"error": "Task not found"}
-    result = task_results.get(task_id)
-    return {"task_id": task_id, "status": status, "result": result}
 
+    task = tasks[task_id]
+    return {"task_id": task.id, "status": task.status.value, "result": task.result}
