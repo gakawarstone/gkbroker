@@ -85,10 +85,11 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     ```bash
     pip install -r requirements.txt
     ```
-2.  **Run the application:**
+2. **Run the application:**
     ```bash
-    uvicorn main:app --reload
+    uvicorn app.main:app --reload
     ```
+
 
 ## How to Use
 
