@@ -9,13 +9,14 @@ class TaskStatus(str, Enum):
     PROCESSING = "processing"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 class Task(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), description="Unique task identifier")
     function: str = Field(..., description="Function name to execute")
     data: List[Any] = Field(default_factory=list, description="Task data payload")
     status: TaskStatus = Field(default=TaskStatus.PENDING, description="Current task status")
-    result: Optional[str] = Field(default=None, description="Task result or error message")
+    result: Optional[Any] = Field(default=None, description="Task result or error message")
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         description="Timestamp when task was created",
@@ -27,8 +28,11 @@ class TaskPayload(BaseModel):
 
 class TaskResult(BaseModel):
     task_id: str
-    result: str
+    result: Any
 
 class TaskError(BaseModel):
     task_id: str
     error_message: str
+
+class BatchTaskRequest(BaseModel):
+    task_ids: List[str] = Field(..., min_length=1)

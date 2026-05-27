@@ -14,7 +14,7 @@ async def cleanup_tasks_job(interval_seconds: int = 3600, expiration_days: int =
             to_delete = [
                 task_id
                 for task_id, task in broker.tasks.items()
-                if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED]
+                if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED]
                 and task.created_at < expiration_cutoff
             ]
             

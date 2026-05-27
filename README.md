@@ -79,6 +79,43 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     }
     ```
 
+### Check Batch Task Results
+
+*   **POST** `/results/batch`
+*   **Payload:**
+    ```json
+    {
+        "task_ids": ["task-1", "task-2"]
+    }
+    ```
+*   **Response:**
+    ```json
+    {
+        "tasks": {
+            "task-1": {"status": "completed", "result": "task result"},
+            "task-2": {"status": "missing"}
+        }
+    }
+    ```
+
+### Cancel Batch Tasks
+
+*   **DELETE** `/cancel/batch`
+*   **Payload:**
+    ```json
+    {
+        "task_ids": ["task-1", "task-2"]
+    }
+    ```
+*   **Response:**
+    ```json
+    {
+        "cancelled": ["task-1"],
+        "missing": ["task-2"],
+        "not_cancelled": []
+    }
+    ```
+
 ## How to Run
 
 1.  **Install dependencies:**

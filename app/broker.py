@@ -24,10 +24,10 @@ class TaskBroker:
             return None
 
         task = self.tasks[task_id]
-        if task.status == TaskStatus.PENDING:
+        if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING):
             if task.function in self.function_queues and task_id in self.function_queues[task.function]:
                 self.function_queues[task.function].remove(task_id)
-            del self.tasks[task_id]
+            task.status = TaskStatus.CANCELLED
             return task
         return None
 
@@ -35,16 +35,22 @@ class TaskBroker:
         if function_name not in self.function_queues or not self.function_queues[function_name]:
             return None
 
-        task_id = self.function_queues[function_name].popleft()
-        task = self.tasks[task_id]
-        task.status = TaskStatus.PROCESSING
-        return task
+        while self.function_queues[function_name]:
+            task_id = self.function_queues[function_name].popleft()
+            task = self.tasks.get(task_id)
+            if task and task.status == TaskStatus.PENDING:
+                task.status = TaskStatus.PROCESSING
+                return task
+
+        return None
 
     def submit_result(self, result: TaskResult) -> bool:
         if result.task_id not in self.tasks:
             return False
         
         task = self.tasks[result.task_id]
+        if task.status == TaskStatus.CANCELLED:
+            return False
         task.result = result.result
         task.status = TaskStatus.COMPLETED
         return True
@@ -54,6 +60,8 @@ class TaskBroker:
             return False
         
         task = self.tasks[error.task_id]
+        if task.status == TaskStatus.CANCELLED:
+            return False
         task.result = error.error_message
         task.status = TaskStatus.FAILED
         return True
