@@ -25,13 +25,37 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     ```json
     {
         "task_id": "some-uuid",
-        "status": "pending"
+        "status": "queued"
+    }
+    ```
+
+### Enqueue Tasks in a Batch
+
+*   **POST** `/enqueue/batch`
+*   All items are validated before any task is enqueued.
+*   **Payload:**
+    ```json
+    {
+        "tasks": [
+            {"function": "function_name", "data": ["first"]},
+            {"function": "function_name", "data": ["second"]}
+        ]
+    }
+    ```
+*   **Response:**
+    ```json
+    {
+        "tasks": [
+            {"task_id": "task-1", "status": "queued"},
+            {"task_id": "task-2", "status": "queued"}
+        ]
     }
     ```
 
 ### Get a Task
 
-*   **GET** `/get_task`
+*   **POST** `/tasks/claim?function=function_name`
+*   The legacy **GET** `/get_task?function=function_name` endpoint remains available but is deprecated.
 *   **Response (Task available):**
     ```json
     {
@@ -46,6 +70,24 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
         "task_id": null,
         "function": null,
         "data": null
+    }
+    ```
+
+### Claim Tasks in a Batch
+
+*   **POST** `/tasks/claim/batch?function=function_name&limit=10`
+*   `limit` defaults to 10 and must be between 1 and 100.
+*   Tasks are returned in queue order. An empty `tasks` list means none are available.
+*   **Response:**
+    ```json
+    {
+        "tasks": [
+            {
+                "task_id": "task-1",
+                "function": "function_name",
+                "data": ["any", "data"]
+            }
+        ]
     }
     ```
 
@@ -67,6 +109,75 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     }
     ```
 
+### Submit Results in a Batch
+
+*   **POST** `/submit_results/batch`
+*   Each item is processed independently. Unknown IDs are reported in `missing`,
+    while tasks that are not running are reported in `rejected`.
+*   **Payload:**
+    ```json
+    {
+        "results": [
+            {"task_id": "task-1", "result": "first result"},
+            {"task_id": "task-2", "result": "second result"}
+        ]
+    }
+    ```
+*   **Response:**
+    ```json
+    {
+        "completed": ["task-1"],
+        "missing": [],
+        "rejected": [
+            {
+                "task_id": "task-2",
+                "status": "cancelled",
+                "reason": "Cannot complete task in cancelled state"
+            }
+        ]
+    }
+    ```
+
+### Submit an Error
+
+*   **POST** `/submit_error`
+*   **Payload:**
+    ```json
+    {
+        "task_id": "some-uuid",
+        "error_message": "task failed"
+    }
+    ```
+*   **Response:**
+    ```json
+    {
+        "status": "failed",
+        "task_id": "some-uuid"
+    }
+    ```
+
+### Submit Errors in a Batch
+
+*   **POST** `/submit_errors/batch`
+*   Like batch result submission, each item has an independent outcome.
+*   **Payload:**
+    ```json
+    {
+        "errors": [
+            {"task_id": "task-1", "error_message": "first failure"},
+            {"task_id": "task-2", "error_message": "second failure"}
+        ]
+    }
+    ```
+*   **Response:**
+    ```json
+    {
+        "failed": ["task-1"],
+        "missing": ["task-2"],
+        "rejected": []
+    }
+    ```
+
 ### Check Task Result
 
 *   **GET** `/result/{task_id}`
@@ -74,7 +185,7 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     ```json
     {
         "task_id": "some-uuid",
-        "status": "pending" | "processing" | "completed",
+        "status": "queued" | "running" | "completed" | "failed" | "cancelled",
         "result": "task result" | null
     }
     ```
@@ -136,7 +247,7 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     ```
 2.  **Get a task (by a worker):**
     ```bash
-    curl http://127.0.0.1:8000/get_task
+    curl -X POST "http://127.0.0.1:8000/tasks/claim?function=my_function"
     ```
 3.  **Submit a result (by a worker):**
     ```bash
@@ -146,3 +257,10 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     ```bash
     curl http://127.0.0.1:8000/result/your-task-id
     ```
+
+## Deployment Limitations
+
+Task and queue state is held in process memory. It is lost on restart and is not
+shared between multiple Uvicorn workers or application instances. Run a single
+worker, or replace the in-memory broker with shared durable storage before using
+the service for distributed or durable workloads.
