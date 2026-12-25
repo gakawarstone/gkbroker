@@ -4,7 +4,7 @@ ARG BLOOD_VERSION=0.0.23
 ARG BLOOD_SHA256_AMD64=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
 ARG BLOOD_SHA256_ARM64=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld musl-dev
 
 RUN set -eu; \
     case "$(dpkg --print-architecture)" in \
@@ -23,9 +23,12 @@ ENV PATH="/opt/blood:$PATH"
 WORKDIR /src
 COPY package.blood package.lock ./
 COPY src/ ./src/
-RUN blood pkg fetch && blood build -o /gkbroker
+# A static, size-optimized binary, so the final image needs no other file.
+RUN blood pkg fetch \
+    && blood build --target "$(uname -m)-unknown-linux-musl" --opt z --lto full -o /gkbroker
 
-FROM gcr.io/distroless/base-debian13:nonroot
+FROM scratch
 COPY --from=build /gkbroker /gkbroker
+USER 65532:65532
 EXPOSE 8000
 CMD ["/gkbroker"]
