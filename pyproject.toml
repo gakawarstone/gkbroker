@@ -1,13 +1,9 @@
 [project]
-name = "gkbroker"
-version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+name = "gkbroker-tests"
+version = "0.2.0"
+description = "Black-box tests and benchmarks for the gkbroker server"
 requires-python = ">=3.9"
-dependencies = [
-    "fastapi>=0.116.1",
-    "uvicorn>=0.35.0",
-]
+dependencies = []
 
 [dependency-groups]
 dev = [
@@ -15,5 +11,5 @@ dev = [
     "pytest>=8.4.2",
 ]
 
-[tool.pytest.ini_options]
-pythonpath = ["."]
+[tool.uv]
+package = false

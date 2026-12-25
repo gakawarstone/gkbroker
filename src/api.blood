@@ -1,0 +1,365 @@
+/// The HTTP API: routes, JSON bodies and status codes over [[Broker]].
+namespace gkbroker
+
+priv const ENQUEUE: u32 = 0
+priv const ENQUEUE_BATCH: u32 = 1
+priv const CANCEL_BATCH: u32 = 2
+priv const CANCEL: u32 = 3
+priv const CLAIM: u32 = 4
+priv const CLAIM_BATCH: u32 = 5
+priv const SUBMIT_RESULT: u32 = 6
+priv const SUBMIT_RESULTS: u32 = 7
+priv const SUBMIT_ERROR: u32 = 8
+priv const SUBMIT_ERRORS: u32 = 9
+priv const RESULT: u32 = 10
+priv const RESULTS_BATCH: u32 = 11
+priv const GET_TASK: u32 = 12
+
+/// Periodic removal of old finished tasks.
+pub service Cleanup {
+    /// Drops tasks that finished more than `max_age_ns` ago and returns how many went.
+    fn remove_older_than(max_age_ns: u64) -> u64
+}
+
+priv fn shared_broker(key: std.crypto.SipKey) -> std.sync.Shared<std.sync.Mutex<Broker>> {
+    std.sync.Shared.new_mutex<Broker>(Broker.new(key))
+}
+
+/// Serves one in-memory [[Broker]], whose function map is keyed with `key`.
+pub layer Api.Memory(move key: std.crypto.SipKey): http.App, Cleanup needs { std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Shared<std.sync.Mutex<Broker>> = shared_broker(key)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/enqueue", ENQUEUE)?
+        b.add(.Post, "/enqueue/batch", ENQUEUE_BATCH)?
+        b.add(.Delete, "/cancel/batch", CANCEL_BATCH)?
+        b.add(.Delete, "/cancel/{task_id}", CANCEL)?
+        b.add(.Post, "/tasks/claim", CLAIM)?
+        b.add(.Post, "/tasks/claim/batch", CLAIM_BATCH)?
+        // Deprecated: new workers should use POST /tasks/claim.
+        b.add(.Get, "/get_task", GET_TASK)?
+        b.add(.Post, "/submit_result", SUBMIT_RESULT)?
+        b.add(.Post, "/submit_results/batch", SUBMIT_RESULTS)?
+        b.add(.Post, "/submit_error", SUBMIT_ERROR)?
+        b.add(.Post, "/submit_errors/batch", SUBMIT_ERRORS)?
+        b.add(.Get, "/result/{task_id}", RESULT)?
+        b.add(.Post, "/results/batch", RESULTS_BATCH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 405 {
+            return detail(405, b"\"Method Not Allowed\"").with_header("Allow", req.allow)
+        }
+        if req.route_id == http.NO_ROUTE { return detail(404, b"\"Not Found\"") }
+        std.sync.Shared.with_mutex(state) { mut b =>
+            try {
+                answer(mut b, req)?
+            } catch {
+                Invalid { detail: found } => detail(422, found.view_of()),
+                std.json.Bad { at, expected, .. } => detail(422, bad_json_detail(at, "Expecting $expected").view_of()),
+                std.os.Errno { .. } => detail(500, b"\"Internal Server Error\""),
+            }
+        }
+    }
+
+    fn remove_older_than(max_age_ns: u64) -> u64 {
+        let now = std.sys.Clock.now()
+        if now < max_age_ns { return 0 }
+        std.sync.Shared.with_mutex(state) { mut b => b.remove_finished_before(now - max_age_ns) }
+    }
+}
+
+priv fn answer(mut b: Broker, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Invalid, std.json.Bad, std.os.Errno } {
+    let body = req.body_bytes()
+    match req.route_id {
+        ENQUEUE => {
+            let id = enqueue(mut b, parse_draft(body)?)?
+            let out = std.bytes.Bytes.with_capacity(80)
+            push_queued(mut out, id)
+            json(200, move out)
+        }
+        ENQUEUE_BATCH => enqueue_batch(mut b, parse_drafts(body)?)?,
+        CANCEL_BATCH => cancel_batch(mut b, parse_task_ids(body)?),
+        CANCEL => cancel(mut b, req.param(0) ?? ""),
+        CLAIM | GET_TASK => claim(mut b, parse_claim(req.query(), false)?),
+        CLAIM_BATCH => claim_batch(mut b, parse_claim(req.query(), true)?),
+        SUBMIT_RESULT => submit(mut b, parse_submission(body, .Result)?, .Result),
+        SUBMIT_ERROR => submit(mut b, parse_submission(body, .Error)?, .Error),
+        SUBMIT_RESULTS => submit_batch(mut b, parse_submissions(body, .Result)?, .Result),
+        SUBMIT_ERRORS => submit_batch(mut b, parse_submissions(body, .Error)?, .Error),
+        RESULT => result(b, req.param(0) ?? ""),
+        _ => results_batch(b, parse_task_ids(body)?)?,
+    }
+}
+
+// Response bodies
+
+priv fn json(status: u16, move out: std.bytes.Bytes) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Bytes(out.into_vec()) }
+}
+
+/// `{"detail": value}`, the shape of every refusal.
+priv fn detail(status: u16, value: [u8]) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 12)
+    out.push_str(r#"{"detail":"#)
+    out.push_bytes(value)
+    out.push_byte('}')
+    json(status, move out)
+}
+
+priv fn not_found() -> http.Response { detail(404, b"\"Task not found\"") }
+
+/// The 409 for a task whose state does not allow the call.
+priv fn conflict(message: str, task_id: str, status: Status) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"message":"#)
+    std.json.push_str(mut out, message)
+    out.push_str(r#","task_id":"#)
+    std.json.push_str(mut out, task_id)
+    out.push_str(r#","status":""#)
+    out.push_str(status.public_name())
+    out.push_str("\"}")
+    detail(409, out.view_of())
+}
+
+priv fn push_queued(mut out: std.bytes.Bytes, id: std.Uuid) {
+    out.push_str(r#"{"task_id":""#)
+    out.push_str(id.text())
+    out.push_str(r#"","status":"queued"}"#)
+}
+
+/// `result` as JSON: `null` until the task has one.
+priv fn push_result(mut out: std.bytes.Bytes, task: Task) {
+    if task.result.is_empty() { out.push_str("null") } else { out.push_bytes(task.result) }
+}
+
+/// `{"<name>":[...],"missing":[...],"<refused>":[...]}`, the shape of every batch report.
+priv struct Report {
+    done: std.bytes.Bytes
+    missing: std.bytes.Bytes
+    refused: std.bytes.Bytes
+}
+
+priv fn Report.new() -> Report {
+    Report { done: std.bytes.Bytes.new(), missing: std.bytes.Bytes.new(), refused: std.bytes.Bytes.new() }
+}
+
+priv fn push_item(mut list: std.bytes.Bytes, task_id: str) {
+    if list.len() > 0 { list.push_byte(',') }
+    std.json.push_str(mut list, task_id)
+}
+
+priv fn push_refusal(mut list: std.bytes.Bytes, task_id: str, status: Status, reason: str) {
+    if list.len() > 0 { list.push_byte(',') }
+    list.push_str(r#"{"task_id":"#)
+    std.json.push_str(mut list, task_id)
+    list.push_str(r#","status":""#)
+    list.push_str(status.public_name())
+    list.push_str(r#"","reason":"#)
+    std.json.push_str(mut list, reason)
+    list.push_byte('}')
+}
+
+priv fn Report.response(r: Report, done: str, refused: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(r.done.len() + r.missing.len() + r.refused.len() + 64)
+    out.push_str("{\"$done\":[")
+    out.push_bytes(r.done.view_of())
+    out.push_str(r#"],"missing":["#)
+    out.push_bytes(r.missing.view_of())
+    out.push_str("],\"$refused\":[")
+    out.push_bytes(r.refused.view_of())
+    out.push_str("]}")
+    json(200, move out)
+}
+
+// Operations
+
+/// The id a client sent, or `.None` when no task can have it. Ids are issued in lowercase and
+/// compared as text, so an uppercase spelling names no task.
+priv fn known_id(text: str) -> Option<std.Uuid> {
+    let bytes: [u8] = text
+    if bytes.any({ c => c >= 'A' && c <= 'Z' }) { return .None }
+    (try std.Uuid.parse(text)).ok()
+}
+
+priv fn enqueue(mut b: Broker, move draft: Draft) -> std.Uuid needs { std.sys.Random } fails { std.os.Errno } {
+    let Draft { function, data } = move draft
+    let id = std.Uuid.v4()?
+    b.enqueue(id, move function, move data)
+    id
+}
+
+priv fn enqueue_batch(mut b: Broker, move drafts: Vec<Draft>) -> http.Response needs { std.sys.Random } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.with_capacity(drafts.len() * 72 + 16)
+    out.push_str(r#"{"tasks":["#)
+    let first = true
+    for draft in move drafts {
+        if !first { out.push_byte(',') }
+        first = false
+        let id = enqueue(mut b, move draft)?
+        push_queued(mut out, id)
+    }
+    out.push_str("]}")
+    json(200, move out)
+}
+
+/// Claims one task and writes it to `out`, or returns `false` when none is waiting.
+priv fn push_claimed(mut b: Broker, function: str, mut out: std.bytes.Bytes) -> bool {
+    let .Some(id) = b.claim(function) else { return false }
+    let .Some(task) = b.tasks.get_view(id) else { return false }
+    out.push_str(r#"{"task_id":""#)
+    out.push_str(id.text())
+    out.push_str(r#"","function":"#)
+    std.json.push_str(mut out, task.function)
+    out.push_str(r#","data":"#)
+    out.push_bytes(task.data)
+    out.push_byte('}')
+    true
+}
+
+priv fn claim(mut b: Broker, query: ClaimQuery) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    if !push_claimed(mut b, query.function, mut out) {
+        out.push_str(r#"{"task_id":null,"function":null,"data":null}"#)
+    }
+    json(200, move out)
+}
+
+priv fn claim_batch(mut b: Broker, query: ClaimQuery) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"tasks":["#)
+    for i in 0..query.limit {
+        let item = std.bytes.Bytes.new()
+        if !push_claimed(mut b, query.function, mut item) { break }
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(item.view_of())
+    }
+    out.push_str("]}")
+    json(200, move out)
+}
+
+priv fn SubmissionKind.status(k: SubmissionKind) -> Status { if k is .Result { .Completed } else { .Failed } }
+
+priv fn SubmissionKind.refusal(k: SubmissionKind, status: Status) -> str {
+    let verb = if k is .Result { "complete" } else { "fail" }
+    "Cannot $verb task in ${status.state_name()} state"
+}
+
+priv fn finish(mut b: Broker, task_id: str, move result: Vec<u8>, kind: SubmissionKind) -> Outcome needs { std.sys.Clock } {
+    let .Some(id) = known_id(task_id) else { return .Missing }
+    b.finish(id, kind.status(), move result, std.sys.Clock.now())
+}
+
+priv fn submit(mut b: Broker, move sent: Submission, kind: SubmissionKind) -> http.Response needs { std.sys.Clock } {
+    let Submission { task_id, result } = move sent
+    match finish(mut b, task_id, move result, kind) {
+        .Missing => not_found(),
+        .Rejected(status) => conflict(kind.refusal(status), task_id, status),
+        .Done => {
+            let out = std.bytes.Bytes.with_capacity(80)
+            out.push_str(r#"{"status":""#)
+            out.push_str(kind.status().public_name())
+            out.push_str(r#"","task_id":"#)
+            std.json.push_str(mut out, task_id)
+            out.push_byte('}')
+            json(200, move out)
+        }
+    }
+}
+
+priv fn submit_batch(mut b: Broker, move sent: Vec<Submission>, kind: SubmissionKind) -> http.Response needs { std.sys.Clock } {
+    let report = Report.new()
+    for item in move sent {
+        let Submission { task_id, result } = move item
+        match finish(mut b, task_id, move result, kind) {
+            .Done => push_item(mut report.done, task_id),
+            .Missing => push_item(mut report.missing, task_id),
+            .Rejected(status) => push_refusal(mut report.refused, task_id, status, kind.refusal(status)),
+        }
+    }
+    report.response(kind.status().public_name(), "rejected")
+}
+
+priv fn cancel_known(mut b: Broker, task_id: str) -> Option<Status> needs { std.sys.Clock } {
+    let .Some(id) = known_id(task_id) else { return .None }
+    b.cancel(id, std.sys.Clock.now())
+}
+
+priv fn cancel(mut b: Broker, task_id: str) -> http.Response needs { std.sys.Clock } {
+    let .Some(before) = cancel_known(mut b, task_id) else { return not_found() }
+    if before.is_finished() { return conflict("Task is already finished", task_id, before) }
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_str(r#"{"task_id":"#)
+    std.json.push_str(mut out, task_id)
+    out.push_str(r#","status":"cancelled"}"#)
+    json(200, move out)
+}
+
+/// Unlike the single call, cancelling a cancelled task again counts as success here.
+priv fn cancel_batch(mut b: Broker, task_ids: Vec<str>) -> http.Response needs { std.sys.Clock } {
+    let report = Report.new()
+    for task_id in task_ids {
+        match cancel_known(mut b, task_id) {
+            .None => push_item(mut report.missing, task_id),
+            .Some(before) => {
+                if before is .Completed | .Failed {
+                    push_refusal(mut report.refused, task_id, before, "task is already finished")
+                } else {
+                    push_item(mut report.done, task_id)
+                }
+            }
+        }
+    }
+    report.response("cancelled", "not_cancelled")
+}
+
+priv fn result(b: Broker, task_id: str) -> http.Response {
+    let .Some(id) = known_id(task_id) else { return not_found() }
+    let .Some(task) = b.tasks.get_view(id) else { return not_found() }
+    let out = std.bytes.Bytes.with_capacity(task.result.len() + 96)
+    out.push_str(r#"{"task_id":""#)
+    out.push_str(id.text())
+    out.push_str(r#"","status":""#)
+    out.push_str(task.status.public_name())
+    out.push_str(r#"","result":"#)
+    push_result(mut out, task)
+    out.push_byte('}')
+    json(200, move out)
+}
+
+priv fn push_batch_status(mut out: std.bytes.Bytes, b: Broker, task_id: str) {
+    let found: Option<std.Uuid> = known_id(task_id)
+    let .Some(id) = found else {
+        out.push_str(r#"{"status":"missing"}"#)
+        return
+    }
+    let .Some(task) = b.tasks.get_view(id) else {
+        out.push_str(r#"{"status":"missing"}"#)
+        return
+    }
+    out.push_str(r#"{"status":""#)
+    out.push_str(task.status.public_name())
+    out.push_byte('"')
+    if task.status is .Completed | .Failed {
+        out.push_str(if task.status is .Completed { r#","result":"# } else { r#","error_message":"# })
+        push_result(mut out, task)
+    }
+    out.push_byte('}')
+}
+
+/// Keyed by id, so an id asked for twice is answered once.
+priv fn results_batch(b: Broker, task_ids: Vec<str>) -> http.Response needs { std.sys.Random } fails { std.os.Errno } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(std.crypto.SipKey.random()?)
+    let out = std.bytes.Bytes.with_capacity(task_ids.len() * 64 + 16)
+    out.push_str(r#"{"tasks":{"#)
+    for task_id in task_ids {
+        if seen.contains_str(task_id) { continue }
+        if seen.len() > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, task_id)
+        out.push_byte(':')
+        push_batch_status(mut out, b, task_id)
+        seen.insert(task_id.clone(), true)
+    }
+    out.push_str("}}")
+    json(200, move out)
+}

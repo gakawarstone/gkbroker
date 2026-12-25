@@ -1,14 +1,25 @@
-from datetime import datetime, timedelta, timezone
+"""Black-box tests: every test talks HTTP to a freshly started server.
+
+Build the server first (`make build`). GKBROKER_CMD runs another implementation instead; the
+command gets its port in $PORT.
+"""
+
+import asyncio
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import time
+from pathlib import Path
 
 import httpx
 import pytest
 
-from app.broker import TaskBroker, broker
-from app.main import app
-from app.models import TaskPayload, TaskResult
-
 
 pytestmark = pytest.mark.anyio
+
+DEFAULT_CMD = str(Path(__file__).resolve().parent.parent / "gkbroker")
 
 
 @pytest.fixture
@@ -16,20 +27,39 @@ def anyio_backend():
     return "asyncio"
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 @pytest.fixture
-async def client():
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+def server():
+    port = free_port()
+    process = subprocess.Popen(
+        shlex.split(os.environ.get("GKBROKER_CMD", DEFAULT_CMD)),
+        env={**os.environ, "PORT": str(port)},
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                assert process.poll() is None, "server exited during startup"
+                assert time.monotonic() < deadline, "server did not start"
+                time.sleep(0.01)
+        yield process, f"http://127.0.0.1:{port}"
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.fixture
+async def client(server):
+    async with httpx.AsyncClient(base_url=server[1]) as async_client:
         yield async_client
-
-
-@pytest.fixture(autouse=True)
-def clear_broker():
-    broker.tasks.clear()
-    broker.function_queues.clear()
-    yield
-    broker.tasks.clear()
-    broker.function_queues.clear()
 
 
 async def enqueue(client, function="parse", data=None):
@@ -365,27 +395,70 @@ async def test_result_submission_distinguishes_missing_task(client):
     assert response.status_code == 404
 
 
-async def test_empty_function_queues_are_pruned():
-    local_broker = TaskBroker()
-    first = local_broker.enqueue(TaskPayload(function="claim", data=[]))
-    second = local_broker.enqueue(TaskPayload(function="cancel", data=[]))
+async def test_payloads_round_trip_unchanged(client):
+    data = [None, True, -2.5, 10**25, "\u00e9\n\"\\ \U0001f600", {"a": [1, {"b": None}]}, []]
+    task_id = await enqueue(client, function="\u0444 /&+=%", data=data)
 
-    assert local_broker.get_task("claim") == first
-    assert "claim" not in local_broker.function_queues
-    assert local_broker.cancel(second.id) == second
-    assert "cancel" not in local_broker.function_queues
+    assert await claim(client, "\u0444 /&+=%") == {
+        "task_id": task_id,
+        "function": "\u0444 /&+=%",
+        "data": data,
+    }
+    response = await client.post("/submit_result", json={"task_id": task_id, "result": data})
+    assert response.status_code == 200
+    assert (await client.get(f"/result/{task_id}")).json()["result"] == data
 
 
-async def test_cleanup_uses_terminal_timestamp_not_creation_timestamp():
-    local_broker = TaskBroker()
-    old_task = local_broker.enqueue(TaskPayload(function="work", data=[]))
-    old_task.created_at = datetime.now(timezone.utc) - timedelta(days=10)
-    local_broker.get_task("work")
-    local_broker.submit_result(TaskResult(task_id=old_task.id, result="done"))
+async def test_large_payloads_are_accepted(client):
+    blob = "x" * (5 * 1024 * 1024)
+    task_id = await enqueue(client, data=[blob])
+    assert await claim(client) == {"task_id": task_id, "function": "parse", "data": [blob]}
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
-    assert local_broker.remove_finished_before(cutoff) == 0
 
-    old_task.finished_at = datetime.now(timezone.utc) - timedelta(days=2)
-    assert local_broker.remove_finished_before(cutoff) == 1
-    assert local_broker.get_status(old_task.id) is None
+async def test_validation_errors_name_every_bad_field(client):
+    response = await client.post("/enqueue/batch", json={"tasks": [{"function": 1}, 3]})
+    assert response.status_code == 422
+    assert [(item["type"], item["loc"]) for item in response.json()["detail"]] == [
+        ("string_type", ["body", "tasks", 0, "function"]),
+        ("missing", ["body", "tasks", 0, "data"]),
+        ("model_attributes_type", ["body", "tasks", 1]),
+    ]
+
+    malformed = await client.post(
+        "/enqueue", content="{bad", headers={"content-type": "application/json"}
+    )
+    assert malformed.status_code == 422
+    assert malformed.json()["detail"][0]["type"] == "json_invalid"
+
+    assert (await client.post("/tasks/claim")).status_code == 422
+
+
+async def test_deprecated_get_task_still_claims(client):
+    task_id = await enqueue(client)
+    response = await client.get("/get_task", params={"function": "parse"})
+    assert response.json()["task_id"] == task_id
+    assert await claim(client) == {"task_id": None, "function": None, "data": None}
+
+
+async def test_unknown_routes_and_methods(client):
+    missing = await client.get("/nope")
+    assert (missing.status_code, missing.json()) == (404, {"detail": "Not Found"})
+    wrong_method = await client.get("/enqueue")
+    assert (wrong_method.status_code, wrong_method.json()) == (405, {"detail": "Method Not Allowed"})
+    assert wrong_method.headers["allow"] == "POST"
+
+
+async def test_concurrent_workers_never_share_a_task(client):
+    created = await asyncio.gather(*(enqueue(client, data=[i]) for i in range(200)))
+    claimed = await asyncio.gather(*(claim(client) for _ in range(250)))
+    task_ids = [task["task_id"] for task in claimed if task["task_id"]]
+    assert sorted(task_ids) == sorted(created)
+
+
+async def test_sigterm_stops_the_server_cleanly(server, client):
+    await enqueue(client)
+    await client.aclose()
+    process, _ = server
+    process.send_signal(signal.SIGTERM)
+    # Uvicorn re-raises the signal after its own clean shutdown.
+    assert process.wait(timeout=10) in (0, -signal.SIGTERM)

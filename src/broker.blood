@@ -1,0 +1,180 @@
+/// The task state machine. It performs no I/O: callers pass ids and the clock reading in.
+namespace gkbroker
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Pending
+    Processing
+    Completed
+    Failed
+    Cancelled
+}
+
+/// The spelling API clients see.
+pub fn Status.public_name(s: Status) -> str {
+    match s {
+        .Pending => "queued",
+        .Processing => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// The spelling used inside "Cannot complete task in ... state" messages.
+pub fn Status.state_name(s: Status) -> str {
+    match s {
+        .Pending => "pending",
+        .Processing => "processing",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn Status.is_finished(s: Status) -> bool {
+    s is .Completed | .Failed | .Cancelled
+}
+
+/// `data` and `result` are kept as the JSON text the client sent, already validated.
+pub struct Task {
+    pub function: str
+    pub data: Vec<u8>
+    pub status: Status = .Pending
+    /// Empty until the task completes or fails.
+    pub result: Vec<u8> = []
+    /// Monotonic nanoseconds, meaningful once `status` is finished.
+    pub finished_ns: u64 = 0
+}
+
+/// Ids waiting for one function. Cancelling leaves the id in `ids` and lowers `live`, so it
+/// costs no scan; `Broker.cancel` compacts once stale ids outnumber live ones.
+pub struct Queue {
+    pub ids: std.VecDeque<std.Uuid>
+    pub live: u64 = 0
+}
+
+pub struct Broker {
+    pub tasks: Map<std.Uuid, Task>
+    /// Function names come from clients, so this map is keyed against hash flooding.
+    pub queues: std.SecureMap<str, Queue>
+}
+
+/// What happened to a submitted result or error.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Done
+    Missing
+    Rejected { status: Status }
+}
+
+/// Stale ids a queue may hold before it is compacted, however few live ones it has.
+priv const STALE_SLACK: u64 = 32
+
+pub fn Broker.new(key: std.crypto.SipKey) -> Broker {
+    Broker { tasks: Map.new(), queues: std.SecureMap.with_key(key) }
+}
+
+pub fn Broker.enqueue(mut b: Broker, id: std.Uuid, move function: str, move data: Vec<u8>) {
+    let at = b.queues.ensure_str(function, Queue { ids: std.VecDeque.new() })
+    b.queues.with_value_mut(at) { mut q =>
+        q.ids.push_back(id)
+        q.live += 1
+    }
+    b.tasks.insert(id, Task { function, data })
+}
+
+/// Marks the oldest pending task of `function` as processing and returns its id.
+pub fn Broker.claim(mut b: Broker, function: str) -> Option<std.Uuid> {
+    let .Some(at) = b.queues.index_of_str_opt(function) else { return .None }
+    let claimed: Option<std.Uuid> = .None
+    let drained = false
+    while claimed is .None && !drained {
+        let next: Option<std.Uuid> = .None
+        b.queues.with_value_mut(at) { mut q => next = q.ids.pop_front() }
+        let .Some(id) = next else {
+            drained = true
+            continue
+        }
+        if b.tasks.index_of_opt(id) is .Some(slot) {
+            b.tasks.with_value_mut(slot) { mut t =>
+                if t.status is .Pending {
+                    t.status = .Processing
+                    claimed = .Some(id)
+                }
+            }
+        }
+    }
+    if claimed is .Some(_) {
+        b.queues.with_value_mut(at) { mut q =>
+            q.live -= 1
+            drained = q.live == 0
+        }
+    }
+    if drained { let _ = b.queues.remove(function) }
+    claimed
+}
+
+/// Moves a processing task to `status` (`.Completed` or `.Failed`) with `result`.
+pub fn Broker.finish(mut b: Broker, id: std.Uuid, status: Status, move result: Vec<u8>, now_ns: u64) -> Outcome {
+    let .Some(at) = b.tasks.index_of_opt(id) else { return .Missing }
+    let outcome: Outcome = .Done
+    b.tasks.with_value_mut(at) { mut t =>
+        if t.status is .Processing {
+            t.status = status
+            t.result = std.mem.take(mut result)
+            t.finished_ns = now_ns
+        } else {
+            outcome = .Rejected(t.status)
+        }
+    }
+    outcome
+}
+
+/// Cancels an unfinished task. Returns the status it had before the call, or `.None` when the
+/// id is unknown; a finished status means nothing changed.
+pub fn Broker.cancel(mut b: Broker, id: std.Uuid, now_ns: u64) -> Option<Status> {
+    let .Some(task) = b.tasks.get_view(id) else { return .None }
+    let before = task.status
+    if before.is_finished() { return .Some(before) }
+    let function = task.function.clone()
+    if b.tasks.index_of_opt(id) is .Some(at) {
+        b.tasks.with_value_mut(at) { mut t =>
+            t.status = .Cancelled
+            t.finished_ns = now_ns
+        }
+    }
+    if before is .Pending { b.forget_queued(function) }
+    .Some(before)
+}
+
+/// Accounts for one queued id of `function` that is no longer pending.
+priv fn Broker.forget_queued(mut b: Broker, function: str) {
+    let .Some(at) = b.queues.index_of_str_opt(function) else { return }
+    let live: u64 = 0
+    let held: u64 = 0
+    b.queues.with_value_mut(at) { mut q =>
+        q.live -= 1
+        live = q.live
+        held = q.ids.len()
+    }
+    if live == 0 {
+        let _ = b.queues.remove(function)
+        return
+    }
+    if held <= live * 2 + STALE_SLACK { return }
+    let old: std.VecDeque<std.Uuid> = std.VecDeque.new()
+    b.queues.with_value_mut(at) { mut q => old = std.mem.replace(mut q.ids, std.VecDeque.new()) }
+    let kept: std.VecDeque<std.Uuid> = std.VecDeque.with_capacity(live)
+    while old.pop_front() is .Some(id) {
+        if b.tasks.get_view(id) is .Some(t) && t.status is .Pending { kept.push_back(id) }
+    }
+    b.queues.with_value_mut(at) { mut q => q.ids = std.mem.take(mut kept) }
+}
+
+/// Drops tasks that finished before `cutoff_ns` and returns how many went.
+pub fn Broker.remove_finished_before(mut b: Broker, cutoff_ns: u64) -> u64 {
+    let before = b.tasks.len()
+    b.tasks.retain { _, t => !(t.status.is_finished() && t.finished_ns < cutoff_ns) }
+    before - b.tasks.len()
+}
