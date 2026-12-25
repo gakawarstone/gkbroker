@@ -1,13 +1,9 @@
 # gkbroker
 
-A simple, in-memory task broker built with FastAPI. This project provides a basic framework for creating, distributing, and monitoring tasks.
+An in-memory task broker with an HTTP API, written in [Blood](https://github.com/anomalyco/blood). Producers enqueue tasks, workers claim them and submit results, and producers read the results back.
 
-## Features
-
-*   **Task Queue:** A simple in-memory queue for managing tasks.
-*   **FastAPI Integration:** Built on the modern, fast (high-performance) web framework for building APIs with Python.
-*   **Asynchronous by Design:** Leverages Python's `async` and `await` for non-blocking I/O.
-*   **Simple API:** Easy-to-use endpoints for enqueuing tasks, fetching tasks for processing, submitting results, and checking task status.
+> [!WARNING]
+> Blood is pre-alpha (0.0.23) and its authors say its TLS and cryptography are not ready for production. This server uses neither TLS nor WebSockets. Put a reverse proxy in front of it if it must face the internet.
 
 ## API Endpoints
 
@@ -229,21 +225,28 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
 
 ## How to Run
 
-1.  **Install dependencies:**
-    ```bash
-    pip install -r requirements.txt
-    ```
-2. **Run the application:**
-    ```bash
-    uvicorn app.main:app --reload
-    ```
+With Docker:
 
+```bash
+docker compose up --build
+```
+
+From source, with [Blood 0.0.23](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer:
+
+```bash
+make build
+PORT=8000 ./gkbroker
+```
+
+The server listens on every interface. `PORT` defaults to 8000. On x86-64 it needs a CPU with AVX2, unless you build it with `BLOOD_CPU=generic`.
+
+`make test` runs the Blood unit tests and the HTTP tests, which need [uv](https://docs.astral.sh/uv/). `make bench` needs Go and Linux.
 
 ## How to Use
 
 1.  **Enqueue a task:**
     ```bash
-    curl -X POST http://127.0.0.1:8000/enqueue -H "Content-Type: application/json" -d '''{"function": "my_function", "data": [1, 2, 3]}'''
+    curl -X POST http://127.0.0.1:8000/enqueue -H "Content-Type: application/json" -d '{"function": "my_function", "data": [1, 2, 3]}'
     ```
 2.  **Get a task (by a worker):**
     ```bash
@@ -251,16 +254,15 @@ A simple, in-memory task broker built with FastAPI. This project provides a basi
     ```
 3.  **Submit a result (by a worker):**
     ```bash
-    curl -X POST http://127.0.0.1:8000/submit_result -H "Content-Type: application/json" -d '''{"task_id": "your-task-id", "result": "some result"}'''
+    curl -X POST http://127.0.0.1:8000/submit_result -H "Content-Type: application/json" -d '{"task_id": "your-task-id", "result": "some result"}'
     ```
 4.  **Check the result:**
     ```bash
     curl http://127.0.0.1:8000/result/your-task-id
     ```
 
-## Deployment Limitations
+## Limits
 
-Task and queue state is held in process memory. It is lost on restart and is not
-shared between multiple Uvicorn workers or application instances. Run a single
-worker, or replace the in-memory broker with shared durable storage before using
-the service for distributed or durable workloads.
+- Tasks live in process memory. A restart loses them, and two instances do not share them. Run one instance.
+- The server deletes a finished task one day after it finished. It checks once an hour.
+- A request body can be up to 64 MiB.

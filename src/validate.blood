@@ -1,0 +1,286 @@
+/// Request validation. Refusals carry the `detail` list FastAPI clients already parse:
+/// `{"type", "loc", "msg", "input"}` for every problem found, not only the first.
+namespace gkbroker
+
+/// A request that did not validate; `detail` is the JSON list for the 422 body.
+pub struct Invalid {
+    pub detail: std.bytes.Bytes
+}
+
+/// Problems collected so far, as comma-separated JSON objects.
+pub struct Issues {
+    priv found: std.bytes.Bytes
+}
+
+pub fn Issues.new() -> Issues { Issues { found: std.bytes.Bytes.new() } }
+
+/// `loc` is the inside of a JSON array, such as `"body","tasks",0`; `input` is JSON text;
+/// `ctx` is a JSON object or empty.
+priv fn Issues.add(mut e: Issues, kind: str, loc: str, msg: str, input: [u8], ctx: str = "") {
+    if e.found.len() > 0 { e.found.push_byte(',') }
+    e.found.push_str(r#"{"type":""#)
+    e.found.push_str(kind)
+    e.found.push_str(r#"","loc":["#)
+    e.found.push_str(loc)
+    e.found.push_str(r#"],"msg":""#)
+    e.found.push_str(msg)
+    e.found.push_str(r#"","input":"#)
+    e.found.push_bytes(input)
+    if ctx.len() > 0 {
+        e.found.push_str(r#","ctx":"#)
+        e.found.push_str(ctx)
+    }
+    e.found.push_byte('}')
+}
+
+/// Fails with everything collected, or returns when there is nothing.
+pub fn Issues.check(move e: Issues) fails { Invalid } {
+    let Issues { found } = move e
+    if found.len() == 0 { return }
+    let detail = std.bytes.Bytes.with_capacity(found.len() + 2)
+    detail.push_byte('[')
+    detail.push_bytes(found.view_of())
+    detail.push_byte(']')
+    fail Invalid { detail }
+}
+
+/// The `detail` list for a body that is not JSON.
+pub fn bad_json_detail(at: u64, reason: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"[{"type":"json_invalid","loc":["body","#)
+    out.push_u64(at)
+    out.push_str(r#"],"msg":"JSON decode error","input":{},"ctx":{"error":"#)
+    std.json.push_str(mut out, reason)
+    out.push_str("}}]")
+    out
+}
+
+/// Parses the request body and checks that it is a JSON object.
+priv fn body_doc(body: [u8]) -> std.json.Doc from { body } fails { Invalid, std.json.Bad } {
+    let issues = Issues.new()
+    let doc = std.json.Doc.new()
+    if body.len() > 0 { doc = std.json.Doc.parse_bytes(body)? }
+    if body.len() == 0 || doc.root().is_null() {
+        issues.add("missing", "\"body\"", "Field required", b"null")
+    } else {
+        let _ = check_object(doc.root(), "\"body\"", mut issues)
+    }
+    issues.check()?
+    doc
+}
+
+priv fn check_object(node: std.json.DocNode, loc: str, mut issues: Issues) -> bool {
+    if node.is_object() { return true }
+    issues.add(
+        "model_attributes_type",
+        loc,
+        "Input should be a valid dictionary or object to extract fields from",
+        node.raw_bytes(),
+    )
+    false
+}
+
+/// Records that `obj` has no `key`. Look values up with `obj.get(key)`, which picks the last one
+/// when a key repeats.
+priv fn add_missing(obj: std.json.DocNode, key: str, loc: str, mut issues: Issues) {
+    issues.add("missing", "$loc,\"$key\"", "Field required", obj.raw_bytes())
+}
+
+priv fn string_at(node: std.json.DocNode, loc: str, mut issues: Issues) -> str {
+    if node.as_str() is .Some(text) { return text }
+    issues.add("string_type", loc, "Input should be a valid string", node.raw_bytes())
+    ""
+}
+
+priv fn string_field(obj: std.json.DocNode, key: str, loc: str, mut issues: Issues) -> str {
+    let .Some(value) = obj.get(key) else {
+        add_missing(obj, key, loc, mut issues)
+        return ""
+    }
+    string_at(value, "$loc,\"$key\"", mut issues)
+}
+
+/// Whether `obj` holds an array under `key`; anything else is recorded.
+priv fn check_list(obj: std.json.DocNode, key: str, loc: str, mut issues: Issues) -> bool {
+    let .Some(value) = obj.get(key) else {
+        add_missing(obj, key, loc, mut issues)
+        return false
+    }
+    if value.is_array() { return true }
+    issues.add("list_type", "$loc,\"$key\"", "Input should be a valid list", value.raw_bytes())
+    false
+}
+
+/// Whether the body holds a non-empty array under `key`.
+priv fn check_batch(root: std.json.DocNode, key: str, mut issues: Issues) -> bool {
+    if !check_list(root, key, "\"body\"", mut issues) { return false }
+    let .Some(list) = root.get(key) else { return false }
+    if list.len() > 0 { return true }
+    issues.add(
+        "too_short",
+        "\"body\",\"$key\"",
+        "List should have at least 1 item after validation, not 0",
+        list.raw_bytes(),
+        r#"{"field_type":"List","min_length":1,"actual_length":0}"#,
+    )
+    false
+}
+
+/// A task to enqueue; `data` is JSON text.
+pub struct Draft {
+    pub function: str
+    pub data: Vec<u8>
+}
+
+/// A result or error to record; `result` is JSON text.
+pub struct Submission {
+    pub task_id: str
+    pub result: Vec<u8>
+}
+
+/// Which body field a submission carries.
+@derive(Copy, Eq)
+pub enum SubmissionKind {
+    Result
+    Error
+}
+
+priv fn draft_at(obj: std.json.DocNode, loc: str, mut issues: Issues) -> Draft {
+    let function = string_field(obj, "function", loc, mut issues)
+    let _ = check_list(obj, "data", loc, mut issues)
+    let data: Vec<u8> = if obj.get("data") is .Some(list) { list.raw_bytes().to_vec() } else { [] }
+    Draft { function, data }
+}
+
+priv fn submission_at(obj: std.json.DocNode, kind: SubmissionKind, loc: str, mut issues: Issues) -> Submission {
+    let task_id = string_field(obj, "task_id", loc, mut issues)
+    let key = if kind is .Result { "result" } else { "error_message" }
+    let .Some(value) = obj.get(key) else {
+        add_missing(obj, key, loc, mut issues)
+        return Submission { task_id, result: [] }
+    }
+    if kind is .Error { let _ = string_at(value, "$loc,\"$key\"", mut issues) }
+    Submission { task_id, result: value.raw_bytes().to_vec() }
+}
+
+pub fn parse_draft(body: [u8]) -> Draft fails { Invalid, std.json.Bad } {
+    let doc = body_doc(body)?
+    let issues = Issues.new()
+    let draft = draft_at(doc.root(), "\"body\"", mut issues)
+    issues.check()?
+    draft
+}
+
+pub fn parse_drafts(body: [u8]) -> Vec<Draft> fails { Invalid, std.json.Bad } {
+    let doc = body_doc(body)?
+    let issues = Issues.new()
+    let out: Vec<Draft> = []
+    let root = doc.root()
+    if check_batch(root, "tasks", mut issues) && root.get("tasks") is .Some(list) {
+        let items = list.elems()
+        let i: u64 = 0
+        while items.next(list) is .Some(item) {
+            let loc = "\"body\",\"tasks\",$i"
+            if check_object(item, loc, mut issues) { out.push(draft_at(item, loc, mut issues)) }
+            i += 1
+        }
+    }
+    issues.check()?
+    out
+}
+
+pub fn parse_submission(body: [u8], kind: SubmissionKind) -> Submission fails { Invalid, std.json.Bad } {
+    let doc = body_doc(body)?
+    let issues = Issues.new()
+    let out = submission_at(doc.root(), kind, "\"body\"", mut issues)
+    issues.check()?
+    out
+}
+
+pub fn parse_submissions(body: [u8], kind: SubmissionKind) -> Vec<Submission> fails { Invalid, std.json.Bad } {
+    let doc = body_doc(body)?
+    let issues = Issues.new()
+    let key = if kind is .Result { "results" } else { "errors" }
+    let out: Vec<Submission> = []
+    let root = doc.root()
+    if check_batch(root, key, mut issues) && root.get(key) is .Some(list) {
+        let items = list.elems()
+        let i: u64 = 0
+        while items.next(list) is .Some(item) {
+            let loc = "\"body\",\"$key\",$i"
+            if check_object(item, loc, mut issues) { out.push(submission_at(item, kind, loc, mut issues)) }
+            i += 1
+        }
+    }
+    issues.check()?
+    out
+}
+
+pub fn parse_task_ids(body: [u8]) -> Vec<str> fails { Invalid, std.json.Bad } {
+    let doc = body_doc(body)?
+    let issues = Issues.new()
+    let out: Vec<str> = []
+    let root = doc.root()
+    if check_batch(root, "task_ids", mut issues) && root.get("task_ids") is .Some(list) {
+        let items = list.elems()
+        let i: u64 = 0
+        while items.next(list) is .Some(item) {
+            out.push(string_at(item, "\"body\",\"task_ids\",$i", mut issues))
+            i += 1
+        }
+    }
+    issues.check()?
+    out
+}
+
+/// The parameters of a claim. `limit` is 1 unless the endpoint takes one.
+pub struct ClaimQuery {
+    pub function: str
+    pub limit: u64
+}
+
+priv const DEFAULT_CLAIM_LIMIT: u64 = 10
+priv const MAX_CLAIM_LIMIT: u64 = 100
+
+/// The last value of `key`, as FastAPI picks it.
+priv fn last_param(pairs: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in pairs {
+        if k == key { found = .Some(v.clone()) }
+    }
+    found
+}
+
+pub fn parse_claim(query: [u8], batch: bool) -> ClaimQuery fails { Invalid } {
+    let pairs = http.Form.parse(std.text.from_utf8_lossy(query))
+    let issues = Issues.new()
+    let function = last_param(pairs, "function")
+    if function is .None { issues.add("missing", r#""query","function""#, "Field required", b"null") }
+    let limit: u64 = if batch { DEFAULT_CLAIM_LIMIT } else { 1 }
+    if batch && last_param(pairs, "limit") is .Some(text) {
+        let input = std.bytes.Bytes.new()
+        std.json.push_str(mut input, text)
+        let loc = r#""query","limit""#
+        match (try std.num.parse_i64(text.trim())).ok() {
+            .None => issues.add(
+                "int_parsing",
+                loc,
+                "Input should be a valid integer, unable to parse string as an integer",
+                input.view_of(),
+            ),
+            .Some(n) => {
+                if n < 1 {
+                    let msg = "Input should be greater than or equal to 1"
+                    issues.add("greater_than_equal", loc, msg, input.view_of(), r#"{"ge":1}"#)
+                } else if n.to_u64() > MAX_CLAIM_LIMIT {
+                    let msg = "Input should be less than or equal to $MAX_CLAIM_LIMIT"
+                    issues.add("less_than_equal", loc, msg, input.view_of(), "{\"le\":$MAX_CLAIM_LIMIT}")
+                } else {
+                    limit = n.to_u64()
+                }
+            }
+        }
+    }
+    issues.check()?
+    ClaimQuery { function: function ?? "", limit }
+}

@@ -1,0 +1,72 @@
+namespace gkbroker
+
+priv fn test_broker() -> Broker { Broker.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn test_id(n: u64) -> std.Uuid { std.Uuid.v7_from(n, 0, n) }
+
+test "tasks are claimed in queue order, per function" {
+    let b = test_broker()
+    b.enqueue(test_id(1), "parse", b"[1]")
+    b.enqueue(test_id(2), "index", b"[2]")
+    b.enqueue(test_id(3), "parse", b"[3]")
+    assert b.claim("parse") == .Some(test_id(1))
+    assert b.claim("parse") == .Some(test_id(3))
+    assert b.claim("parse") is .None
+    assert b.claim("index") == .Some(test_id(2))
+}
+
+test "empty function queues are pruned" {
+    let b = test_broker()
+    b.enqueue(test_id(1), "claim", b"[]")
+    b.enqueue(test_id(2), "cancel", b"[]")
+    assert b.claim("claim") == .Some(test_id(1))
+    assert !b.queues.contains_str("claim")
+    assert b.cancel(test_id(2), 0) == .Some(.Pending)
+    assert !b.queues.contains_str("cancel")
+}
+
+test "cancelled ids are skipped and do not pile up in the queue" {
+    let b = test_broker()
+    for i in 1..=1000 { b.enqueue(test_id(i), "work", b"[]") }
+    for i in 1..=999 { assert b.cancel(test_id(i), 0) == .Some(.Pending) }
+    let .Some(q) = b.queues.get_view_str("work") else {
+        assert false
+        return
+    }
+    assert q.live == 1
+    assert q.ids.len() <= 34
+    assert b.claim("work") == .Some(test_id(1000))
+    assert b.queues.len() == 0
+}
+
+test "cancelling a processing task leaves the queue count alone" {
+    let b = test_broker()
+    b.enqueue(test_id(1), "work", b"[]")
+    b.enqueue(test_id(2), "work", b"[]")
+    assert b.claim("work") == .Some(test_id(1))
+    assert b.cancel(test_id(1), 0) == .Some(.Processing)
+    assert b.cancel(test_id(1), 0) == .Some(.Cancelled)
+    assert b.claim("work") == .Some(test_id(2))
+}
+
+test "only processing tasks can finish, and only once" {
+    let b = test_broker()
+    b.enqueue(test_id(1), "work", b"[]")
+    assert b.finish(test_id(1), .Completed, b"1", 5) == .Rejected(.Pending)
+    assert b.claim("work") == .Some(test_id(1))
+    assert b.finish(test_id(1), .Completed, b"1", 5) == .Done
+    assert b.finish(test_id(1), .Failed, b"2", 5) == .Rejected(.Completed)
+    assert b.finish(test_id(9), .Failed, b"2", 5) == .Missing
+}
+
+test "cleanup goes by when a task finished" {
+    let b = test_broker()
+    b.enqueue(test_id(1), "work", b"[]")
+    b.enqueue(test_id(2), "work", b"[]")
+    assert b.claim("work") == .Some(test_id(1))
+    assert b.finish(test_id(1), .Completed, b"1", 100) == .Done
+    assert b.remove_finished_before(100) == 0
+    assert b.remove_finished_before(101) == 1
+    assert b.tasks.get_view(test_id(1)) is .None
+    assert b.claim("work") == .Some(test_id(2))
+}

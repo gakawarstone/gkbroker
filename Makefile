@@ -1,5 +1,17 @@
-dev:
-	uv run uvicorn main:app --host 0.0.0.0 --reload
+.PHONY: dev build test bench
 
-lock:
-	uv export --no-hashes --format requirements-txt > requirements.txt
+dev:
+	blood run
+
+build:
+	blood build -o ./gkbroker
+
+test: build
+	blood check
+	blood lint
+	blood test
+	uv run pytest
+
+# Add NAME=COMMAND servers to compare against, see bench/run.py.
+bench: build
+	python3 bench/run.py blood=./gkbroker $(SERVERS)
